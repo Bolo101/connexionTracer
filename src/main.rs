@@ -1,4 +1,6 @@
 mod audit;
+#[cfg(unix)]
+mod rdns;
 use netstat2::{get_sockets_info, AddressFamilyFlags, ProtocolFlags, ProtocolSocketInfo};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -10,6 +12,12 @@ use sysinfo::{Networks, Pid, ProcessRefreshKind, System, Users};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 const PAGE: &str = include_str!("index.html");
+const HELP: &str = "NetWatch Audit – visualise et audite les connexions réseau (interface sur http://localhost:PORT)
+
+Usage : netwatch [PORT] [--no-sudo] [--no-open]
+  PORT       port local de l'interface (défaut 8765)
+  --no-sudo  ne pas demander les droits administrateur (Linux) ; certains programmes resteront non identifiés
+  --no-open  ne pas ouvrir le navigateur automatiquement";
 
 #[derive(Serialize, Default, Clone)]
 pub struct Conn {
@@ -18,7 +26,7 @@ pub struct Conn {
     ip: &'static str,
     laddr: String,
     lport: u16,
-    raddr: String,
+    raddr: String, // IP externe : source si connexion entrante, destination si sortante
     rport: u16,
     status: String,
     pid: Option<u32>,
@@ -27,11 +35,12 @@ pub struct Conn {
     cmd: String,
     user: String,
     start: String,
-    host: String,
+    host: String,      // nom de domaine (DNS inverse), vide si inconnu
+    host_ok: bool,     // nom confirmé par résolution directe
+    org: String,       // organisation probable déduite du domaine
     service: String,
     scope: &'static str,
     direction: &'static str,
-    // audit
     score: u32,
     verdict: &'static str,
     reasons: Vec<String>,
@@ -42,7 +51,7 @@ pub struct Conn {
     is_new: bool,
 }
 
-type Dns = Arc<Mutex<HashMap<IpAddr, Option<String>>>>;
+type Dns = Arc<Mutex<HashMap<IpAddr, (Option<(String, bool)>, Instant)>>>;
 
 struct State {
     sys: System,
@@ -56,6 +65,11 @@ struct State {
     trust_file: PathBuf,
     seen: HashMap<String, Instant>,
     started: Instant,
+}
+
+/// Adresse IPv4 « mappée » dans IPv6 (::ffff:a.b.c.d) → IPv4 simple.
+fn canon(ip: IpAddr) -> IpAddr {
+    match ip { IpAddr::V6(a) => a.to_ipv4_mapped().map_or(ip, IpAddr::V4), _ => ip }
 }
 
 fn scope(ip: &IpAddr) -> &'static str {
@@ -81,20 +95,34 @@ fn service(port: u16) -> String {
     .to_string()
 }
 
-fn resolve(dns: &Dns, ip: IpAddr) -> String {
-    let mut m = dns.lock().unwrap();
-    match m.get(&ip) {
-        Some(v) => v.clone().unwrap_or_default(),
-        None => {
-            m.insert(ip, None);
-            let d = Arc::clone(dns);
-            std::thread::spawn(move || {
-                let n = dns_lookup::lookup_addr(&ip).unwrap_or_default();
-                d.lock().unwrap().insert(ip, Some(if n == ip.to_string() { String::new() } else { n }));
-            });
-            String::new()
-        }
+fn lookup_name(ip: IpAddr) -> (String, bool) {
+    #[cfg(unix)]
+    { rdns::lookup(&ip) }
+    #[cfg(windows)]
+    {
+        let n = dns_lookup::lookup_addr(&ip).unwrap_or_default();
+        let n = if n == ip.to_string() { String::new() } else { n };
+        let ok = !n.is_empty() && dns_lookup::lookup_host(&n).map_or(false, |v| v.contains(&ip));
+        (n, ok)
     }
+}
+
+/// Renvoie le nom connu (ou vide) ; lance la résolution en arrière-plan la première fois.
+/// Les échecs sont retentés après 5 min, les succès conservés 1 h.
+fn resolve(dns: &Dns, ip: IpAddr) -> (String, bool) {
+    let mut m = dns.lock().unwrap();
+    if let Some((v, t)) = m.get(&ip) {
+        let ttl = match v { Some((n, _)) if !n.is_empty() => 3600, Some(_) => 300, None => 30 };
+        if t.elapsed().as_secs() < ttl { return v.clone().unwrap_or_default(); }
+    }
+    m.insert(ip, (None, Instant::now()));
+    drop(m);
+    let d = Arc::clone(dns);
+    std::thread::spawn(move || {
+        let r = lookup_name(ip);
+        d.lock().unwrap().insert(ip, (Some(r), Instant::now()));
+    });
+    (String::new(), false)
 }
 
 fn hms(secs: u64) -> String {
@@ -131,24 +159,29 @@ fn snapshot(st: &mut State) -> serde_json::Value {
         }
         match &s.protocol_socket_info {
             ProtocolSocketInfo::Tcp(t) => {
-                c.proto = "TCP"; c.ip = if t.local_addr.is_ipv6() { "IPv6" } else { "IPv4" };
-                c.laddr = t.local_addr.to_string(); c.lport = t.local_port;
+                let (la, ra) = (canon(t.local_addr), canon(t.remote_addr));
+                c.proto = "TCP"; c.ip = if la.is_ipv6() { "IPv6" } else { "IPv4" };
+                c.laddr = la.to_string(); c.lport = t.local_port;
                 c.status = t.state.to_string().to_uppercase().replace(' ', "_");
-                if c.status.contains("LISTEN") || t.remote_addr.is_unspecified() {
+                if c.status.contains("LISTEN") || ra.is_unspecified() {
                     c.direction = "listen"; c.scope = "local"; c.service = service(t.local_port);
                 } else {
-                    c.raddr = t.remote_addr.to_string(); c.rport = t.remote_port;
-                    c.scope = scope(&t.remote_addr); c.service = service(t.remote_port);
-                    c.host = resolve(&st.dns, t.remote_addr);
+                    c.raddr = ra.to_string(); c.rport = t.remote_port; c.scope = scope(&ra);
                     c.direction = if listening.contains(&t.local_port) { "in" } else { "out" };
+                    c.service = service(if c.direction == "in" { c.lport } else { c.rport });
+                    if c.scope != "local" {
+                        let (h, ok) = resolve(&st.dns, ra);
+                        c.org = audit::org(&h).to_string(); c.host = h; c.host_ok = ok;
+                    }
                     let k = format!("{}|{}", c.pid.unwrap_or(0), c.raddr);
                     let first = *st.seen.entry(k).or_insert(now);
                     c.is_new = now.duration_since(first).as_secs() < 180;
                 }
             }
             ProtocolSocketInfo::Udp(u) => {
-                c.proto = "UDP"; c.ip = if u.local_addr.is_ipv6() { "IPv6" } else { "IPv4" };
-                c.laddr = u.local_addr.to_string(); c.lport = u.local_port; c.status = "—".into();
+                let la = canon(u.local_addr);
+                c.proto = "UDP"; c.ip = if la.is_ipv6() { "IPv6" } else { "IPv4" };
+                c.laddr = la.to_string(); c.lport = u.local_port; c.status = "—".into();
                 c.direction = "listen"; c.scope = "local"; c.service = service(u.local_port);
             }
         }
@@ -169,10 +202,31 @@ fn snapshot(st: &mut State) -> serde_json::Value {
     let (down, up) = (rx.saturating_sub(st.last_io.0) as f64 / dt, tx.saturating_sub(st.last_io.1) as f64 / dt);
     st.last = Instant::now(); st.last_io = (rx, tx);
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    serde_json::json!({"conns": rows, "rate": {"up": up, "down": down}, "time": hms(secs), "os": std::env::consts::OS})
+    serde_json::json!({"conns": rows, "rate": {"up": up, "down": down}, "time": hms(secs),
+        "os": std::env::consts::OS, "elevated": elevated(), "version": env!("CARGO_PKG_VERSION")})
 }
 
+/// Linux : true si root (voit tous les processus). Autres systèmes : inconnu.
+fn elevated() -> Option<bool> {
+    let st = std::fs::read_to_string("/proc/self/status").ok()?;
+    Some(st.lines().find(|l| l.starts_with("Uid:"))?.split_whitespace().nth(2)? == "0")
+}
+
+#[cfg(unix)]
+fn home_of(user: &str) -> Option<String> {
+    std::fs::read_to_string("/etc/passwd").ok()?.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.first() == Some(&user)).then(|| f.get(5).map(|h| h.to_string())).flatten()
+    })
+}
+
+/// Le fichier de validations vit toujours dans la config de l'utilisateur réel,
+/// qu'on lance l'outil avec ou sans sudo.
 fn trust_path() -> PathBuf {
+    #[cfg(unix)]
+    if let Some(h) = std::env::var("SUDO_USER").ok().and_then(|u| home_of(&u)) {
+        return PathBuf::from(h).join(".config/netwatch/trust.json");
+    }
     let base = std::env::var_os("APPDATA").map(PathBuf::from)
         .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
@@ -183,6 +237,12 @@ fn trust_path() -> PathBuf {
 fn save_trust(st: &State) {
     if let Some(d) = st.trust_file.parent() { let _ = std::fs::create_dir_all(d); }
     let _ = std::fs::write(&st.trust_file, serde_json::to_string_pretty(&st.trust).unwrap_or_default());
+    #[cfg(unix)]
+    if let (Some(u), Some(g)) = (std::env::var("SUDO_UID").ok().and_then(|v| v.parse().ok()), std::env::var("SUDO_GID").ok().and_then(|v| v.parse().ok())) {
+        // rend le fichier à l'utilisateur, pour qu'il ne reste pas la propriété de root
+        let _ = std::os::unix::fs::chown(&st.trust_file, Some(u), Some(g));
+        if let Some(d) = st.trust_file.parent() { let _ = std::os::unix::fs::chown(d, Some(u), Some(g)); }
+    }
 }
 
 fn hdr(req: &Request, name: &str) -> Option<String> {
@@ -193,8 +253,38 @@ fn json(body: String, code: u16) -> Response<std::io::Cursor<Vec<u8>>> {
     Response::from_string(body).with_status_code(code).with_header(Header::from_bytes("Content-Type", "application/json").unwrap())
 }
 
+/// Ouvre le navigateur avec le compte de l'utilisateur, après un court délai (le temps que le serveur démarre).
+#[cfg(unix)]
+fn open_later(url: &str) {
+    let _ = std::process::Command::new("sh")
+        .args(["-c", "sleep 2; xdg-open \"$1\" >/dev/null 2>&1", "sh", url])
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+        .spawn();
+}
+
+/// Relance le programme sous sudo (remplace le processus). Ne revient que si sudo est introuvable.
+#[cfg(unix)]
+fn reexec_with_sudo(args: &[String]) {
+    use std::os::unix::process::CommandExt;
+    let Ok(exe) = std::env::current_exe() else { return };
+    let sudo = ["/run/wrappers/bin/sudo", "/usr/bin/sudo", "/bin/sudo"].iter().find(|p| std::path::Path::new(p).exists()).copied().unwrap_or("sudo");
+    eprintln!("NetWatch a besoin des droits administrateur pour identifier tous les programmes (mot de passe sudo).\n(--no-sudo pour continuer sans.)");
+    let err = std::process::Command::new(sudo).arg("--").arg(exe).args(args).exec();
+    eprintln!("sudo indisponible ({err}) : poursuite sans droits administrateur.");
+}
+
 fn main() {
-    let port: u16 = std::env::args().nth(1).and_then(|p| p.parse().ok()).unwrap_or(8765);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-h" || a == "--help") { println!("{HELP}"); return; }
+    let (no_sudo, no_open) = (args.iter().any(|a| a == "--no-sudo"), args.iter().any(|a| a == "--no-open"));
+    let port: u16 = args.iter().find_map(|a| a.parse().ok()).unwrap_or(8765);
+    let url = format!("http://localhost:{port}");
+    let mut opened = false;
+    #[cfg(target_os = "linux")]
+    if elevated() == Some(false) && !no_sudo {
+        if !no_open { open_later(&url); opened = true; }
+        reexec_with_sudo(&args);
+    }
     let server = Server::http(("127.0.0.1", port)).unwrap_or_else(|e| { eprintln!("Port {port} indisponible : {e}"); std::process::exit(1) });
     let nets = Networks::new_with_refreshed_list();
     let io = nets.iter().fold((0u64, 0u64), |a, (_, n)| (a.0 + n.total_received(), a.1 + n.total_transmitted()));
@@ -204,9 +294,9 @@ fn main() {
         sys: System::new(), nets, users: Users::new_with_refreshed_list(), last: Instant::now(), last_io: io,
         dns: Arc::default(), hashes: Arc::default(), trust, trust_file, seen: HashMap::new(), started: Instant::now(),
     };
-    let url = format!("http://localhost:{port}");
-    println!("NetWatch Audit sur {url}  (Ctrl+C pour arrêter)\nProgrammes validés : {}", st.trust_file.display());
-    let _ = open::that(&url);
+    println!("NetWatch Audit {} — ouvrez {url}  (Ctrl+C pour arrêter)\nProgrammes validés : {}", env!("CARGO_PKG_VERSION"), st.trust_file.display());
+    // jamais de navigateur lancé en root ; sinon on ouvre la page (sauf si déjà demandé plus haut)
+    if !no_open && !opened && elevated() != Some(true) { let _ = open::that(&url); }
     for mut req in server.incoming_requests() {
         let host_ok = hdr(&req, "Host").map_or(false, |h| matches!(h.split(':').next(), Some("localhost") | Some("127.0.0.1")));
         if !host_ok { let _ = req.respond(Response::empty(403)); continue; }

@@ -29,15 +29,17 @@ table{border-collapse:collapse;width:100%;font-size:13.5px}th,td{text-align:left
 .acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
 #map{overflow:auto;background:var(--cd);border:1px solid var(--ln);border-radius:6px}
 text{fill:var(--tx);font-size:12px}.node{cursor:pointer}.edge{fill:none}
+.dot{display:inline-block;width:10px;height:10px;border-radius:50%}tr.clk{cursor:pointer}tr.clk:hover td{background:var(--bg)}
 .foot{color:var(--mu);font-size:13px;margin:22px 0}
 @media(max-width:700px){dl{grid-template-columns:1fr}.tabs{margin:0}}
 </style>
 <header><h1>NetWatch Audit</h1><span class="mu" id="rt"></span><button id="pz">Pause</button><button id="ex">Exporter le rapport</button></header>
 <div class="wrap">
 <div id="banner"><h2>Analyse en cours…</h2></div>
+<p id="note" class="mu"></p>
 <div class="bar" id="chips"></div>
 <div id="view"></div>
-<p class="foot">Analyse 100 % locale : aucune donnée ne quitte votre ordinateur, sauf si vous cliquez sur un lien de vérification (VirusTotal, AbuseIPDB), qui ouvre alors ce site avec l'empreinte ou l'adresse concernée.
+<p class="foot"><b>✓</b> = domaine confirmé (le nom redonne bien cette IP) ; <b>⚠</b> = nom déclaré par le propriétaire de l'IP, non vérifiable. Analyse 100 % locale : aucune donnée ne quitte votre ordinateur, sauf si vous cliquez sur un lien de vérification (VirusTotal, AbuseIPDB), qui ouvre alors ce site avec l'empreinte ou l'adresse concernée.
 NetWatch applique des règles de bon sens, pas une base de virus : « Suspect » n'est pas une preuve d'infection, et « Fiable » n'est pas une garantie. Gardez aussi un antivirus à jour.</p></div>
 <script>
 const $=s=>document.querySelector(s);
@@ -57,9 +59,11 @@ function summary(g){const o=new Set(g.conns.filter(c=>c.direction=='out'&&c.scop
  if(o)p.push('parle à '+o+' serveur'+(o>1?'s':'')+' sur Internet');if(i)p.push(i+' connexion'+(i>1?'s':'')+' entrante'+(i>1?'s':''));
  if(l)p.push(l+' port'+(l>1?'s':'')+' ouvert'+(l>1?'s':''));
  const lan=g.conns.filter(c=>c.direction=='out'&&c.scope=='lan').length;if(lan)p.push('échange avec le réseau local');return p.join(' · ')||'activité locale'}
-function row(c){const ext=c.scope=='internet'&&c.raddr?' <a target="_blank" rel="noopener noreferrer" href="https://www.abuseipdb.com/check/'+encodeURIComponent(c.raddr)+'">réputation</a>':'';
- if(c.direction=='listen')return '<tr><td>À l\'écoute<td>port '+c.lport+(c.service?' ('+esc(c.service)+')':'')+'<td>'+(c.laddr=='0.0.0.0'||c.laddr=='::'?'ouvert à tout le réseau':'cet ordinateur seulement')+'<td>'+c.proto;
- return '<tr><td>'+(c.direction=='in'?'Entrante depuis':'Sortante vers')+'<td>'+esc(c.raddr)+':'+c.rport+(c.service?' ('+esc(c.service)+')':'')+(c.host?'<br><span class="mu">'+esc(c.host)+'</span>':'')+ext+'<td>'+SC[c.scope]+'<td>'+c.proto+' '+esc(c.status)}
+const DOM=c=>c.host?esc(c.host)+(c.host_ok?' <span title="Nom confirmé : en le résolvant, on retrouve bien cette IP" style="color:var(--ok)">✓</span>':' <span title="Nom déclaré par le propriétaire de l\'IP, non confirmé" style="color:var(--ck)">⚠</span>')+(c.org?' <span class="mu">· '+esc(c.org)+'</span>':''):(c.scope=='internet'?'<span class="mu">domaine inconnu (aucun nom enregistré)</span>':'<span class="mu">—</span>');
+const LK=c=>'<a target="_blank" rel="noopener noreferrer" href="https://www.abuseipdb.com/check/'+encodeURIComponent(c.raddr)+'">réputation</a> · <a target="_blank" rel="noopener noreferrer" href="https://bgp.he.net/ip/'+encodeURIComponent(c.raddr)+'">propriétaire</a>';
+function row(c){
+ if(c.direction=='listen')return '<tr><td>À l\'écoute<td><span class="mu">—</span><td><span class="mu">—</span><td>'+esc(c.laddr)+':'+c.lport+'<td>'+esc(c.service||c.proto)+'<td>'+(c.laddr=='0.0.0.0'||c.laddr=='::'?'ouvert à tout le réseau':'cet ordinateur seulement');
+ return '<tr><td>'+(c.direction=='in'?'Entrante':'Sortante')+'<td><b>'+esc(c.raddr)+'</b><br><span class="mu">'+(c.direction=='in'?'source':'destination')+' · port '+c.rport+'</span>'+(c.scope=='internet'?'<br>'+LK(c):'')+'<td>'+DOM(c)+'<td>'+esc(c.laddr)+':'+c.lport+'<td>'+esc(c.service||c.proto)+'<td>'+SC[c.scope]+' · '+esc(c.status)}
 function card(g){const c=g.c0,why=[...g.why],cmd=D.os=='windows'?'taskkill /PID '+g.pid+' /F':'kill -9 '+g.pid;
  const adv={alert:'<b>Que faire ?</b> 1) Repérez le programme grâce au chemin ci-dessus et vérifiez son empreinte sur VirusTotal. 2) Si vous ne le reconnaissez pas : coupez le réseau, terminez-le'+(g.pid?' (<code>'+cmd+'</code>)':'')+', lancez une analyse antivirus complète, puis changez vos mots de passe depuis un autre appareil.',
   check:'<b>Que faire ?</b> Le plus souvent, il s\'agit d\'un programme que vous avez installé. Vous le reconnaissez ? Cliquez sur « Marquer comme fiable ». Sinon, vérifiez son empreinte sur VirusTotal avant d\'agir.',
@@ -69,7 +73,7 @@ function card(g){const c=g.c0,why=[...g.why],cmd=D.os=='windows'?'taskkill /PID 
  (why.length?'<h4>Pourquoi ce verdict</h4><ul>'+why.map(w=>'<li>'+esc(w)).join('')+'</ul>':'<h4>Pourquoi ce verdict</h4><p>Aucun signe inquiétant.</p>')+
  '<h4>Le programme</h4><dl><dt>Chemin<dd>'+esc(c.exe||'illisible (lancez en administrateur)')+'<dt>Utilisateur<dd>'+esc(c.user||'—')+'<dt>Démarré à<dd>'+esc(c.start||'—')+'<dt>Commande<dd>'+esc(c.cmd||'—')+
  '<dt>Empreinte SHA-256<dd>'+(c.sha256?esc(c.sha256)+'<br><a target="_blank" rel="noopener noreferrer" href="https://www.virustotal.com/gui/file/'+c.sha256+'">Vérifier sur VirusTotal</a>':'calcul en cours ou indisponible')+'</dl>'+
- '<h4>Ses connexions ('+g.conns.length+')</h4><table><tr><th>Sens<th>Destination<th>Où<th>Type</tr>'+g.conns.slice(0,30).map(row).join('')+'</table>'+(g.conns.length>30?'<p class="mu">… et '+(g.conns.length-30)+' autres</p>':'')+
+ '<h4>Ses connexions ('+g.conns.length+')</h4><table><tr><th>Sens<th>IP externe<th>Domaine<th>Adresse locale<th>Service<th>Où / état</tr>'+g.conns.slice(0,30).map(row).join('')+'</table>'+(g.conns.length>30?'<p class="mu">… et '+(g.conns.length-30)+' autres</p>':'')+
  '<div class="adv">'+adv+'</div><div class="acts">'+(c.trusted?'<button data-u="'+esc(c.trust_key)+'">Retirer la validation</button>':'<button data-t="'+esc(c.trust_key)+'" data-h="'+c.sha256+'">Marquer comme fiable</button>')+'</div></div></details>'}
 function render(){if(D.error){$('#banner').className='alert';$('#banner').innerHTML='<h2>Lecture impossible</h2><p>'+esc(D.error)+'</p>';return}
  const all=groups(),n={alert:0,check:0,ok:0};all.forEach(g=>n[g.v]++);
@@ -78,25 +82,31 @@ function render(){if(D.error){$('#banner').className='alert';$('#banner').innerH
   n.check?'<h2>'+n.check+' élément'+(n.check>1?'s':'')+' à vérifier</h2><p>Rien d\'alarmant, mais certains programmes méritent un coup d\'œil.</p>':'<h2>Rien d\'inquiétant détecté</h2><p>'+all.length+' programmes actifs sur le réseau, tous d\'apparence normale.</p>';
  $('#chips').innerHTML=['alert','check','ok'].map(v=>'<button class="chip'+(fv==v?' on':'')+'" data-f="'+v+'"><span class="n '+v+'">'+n[v]+'</span>'+VL[v]+'</button>').join('')+
   '<input id="q" placeholder="Rechercher un programme ou une adresse" size="28" value="'+esc(q)+'"><label class="mu"><input type="checkbox" id="lo"'+(lo?' checked':'')+'> Masquer le trafic interne (127.0.0.1)</label>'+
-  '<span class="tabs"><button data-tab="list" class="'+(tab=='list'?'on':'')+'">Programmes</button><button data-tab="map" class="'+(tab=='map'?'on':'')+'">Carte</button></span>';
+  '<span class="tabs"><button data-tab="list" class="'+(tab=='list'?'on':'')+'">Programmes</button><button data-tab="conns" class="'+(tab=='conns'?'on':'')+'">Connexions</button><button data-tab="map" class="'+(tab=='map'?'on':'')+'">Carte</button></span>';
+ $('#note').textContent=D.elevated===false?'Lancé sans droits administrateur : les programmes d\'autres utilisateurs ne sont pas identifiables. Relancez avec sudo pour un audit complet.':'';
  $('#rt').textContent='↓ '+fmt(D.rate.down)+'  ↑ '+fmt(D.rate.up)+'  · '+D.time;
  const ql=q.toLowerCase(),gs=all.filter(g=>(!fv||g.v==fv)&&(!ql||JSON.stringify(g.conns.map(c=>[c.process,c.raddr,c.host,c.lport,c.rport])).toLowerCase().includes(ql)));
  if(tab=='map')return map(gs);
+ if(tab=='conns')return conns(gs);
  $('#view').innerHTML=gs.map(card).join('')||'<p class="mu">Aucun résultat.</p>';bind()}
 function bind(){document.querySelectorAll('details').forEach(d=>d.ontoggle=()=>d.open?open.add(d.dataset.k):open.delete(d.dataset.k));
  document.querySelectorAll('[data-t]').forEach(x=>x.onclick=()=>post('/api/trust',{key:x.dataset.t,hash:x.dataset.h}));
  document.querySelectorAll('[data-u]').forEach(x=>x.onclick=()=>post('/api/untrust',{key:x.dataset.u}))}
 async function post(u,b){await fetch(u,{method:'POST',headers:{'X-NetWatch':'1','Content-Type':'application/json'},body:JSON.stringify(b)});tick()}
+function conns(gs){const rows=[];gs.forEach(g=>g.conns.filter(c=>c.raddr).forEach(c=>rows.push({g,c})));
+ rows.sort((a,b)=>ORD[a.c.verdict]-ORD[b.c.verdict]||a.g.name.localeCompare(b.g.name));
+ $('#view').innerHTML=rows.length?'<div style="overflow:auto"><table><tr><th><th>Sens<th>Programme<th>IP externe<th>Domaine<th>Service<th>Où</tr>'+rows.slice(0,500).map(({g,c})=>'<tr class="clk" data-g="'+esc(g.key)+'"><td><span class="dot" style="background:'+COL[c.verdict]+'" title="'+VL[c.verdict]+'"></span><td>'+(c.direction=='in'?'Entrante':'Sortante')+'<td>'+esc(c.process)+'<td><b>'+esc(c.raddr)+'</b> <span class="mu">:'+c.rport+' ('+(c.direction=='in'?'source':'destination')+')</span><td>'+DOM(c)+'<td>'+esc(c.service||c.proto)+'<td>'+SC[c.scope]).join('')+'</table></div><p class="mu">Cliquez sur une ligne pour voir le programme concerné.</p>':'<p class="mu">Aucune connexion établie avec ces filtres.</p>';
+ document.querySelectorAll('tr[data-g]').forEach(n=>n.onclick=()=>{open.add(n.dataset.g);tab='list';render();document.querySelector('details[data-k="'+CSS.escape(n.dataset.g)+'"]')?.scrollIntoView()})}
 function map(gs){const W=Math.max($('.wrap').clientWidth-44,700),P=[],R=new Map,E=[];
  gs.forEach(g=>{const m=new Map;g.conns.filter(c=>c.raddr).forEach(c=>{const e=m.get(c.raddr)||m.set(c.raddr,{v:'ok',n:0,c}).get(c.raddr);e.n++;if(ORD[c.verdict]<ORD[e.v])e.v=c.verdict;
-  const r=R.get(c.raddr)||R.set(c.raddr,{n:c.host||c.raddr,v:'ok',k:0}).get(c.raddr);r.k++;if(ORD[c.verdict]<ORD[r.v])r.v=c.verdict});
+  const r=R.get(c.raddr)||R.set(c.raddr,{n:c.host?c.host+' ('+c.raddr+')':c.raddr,v:'ok',k:0}).get(c.raddr);r.k++;if(ORD[c.verdict]<ORD[r.v])r.v=c.verdict});
   if(m.size){P.push(g);m.forEach((e,ip)=>E.push({g,ip,e}))}});
- const rl=[...R].sort((a,b)=>ORD[a[1].v]-ORD[b[1].v]||b[1].k-a[1].k),H=Math.max(P.length,rl.length,3)*30+30,py={},ry={},x1=250,x2=W-250;
+ const rl=[...R].sort((a,b)=>ORD[a[1].v]-ORD[b[1].v]||b[1].k-a[1].k),H=Math.max(P.length,rl.length,3)*30+30,py={},ry={},x1=250,x2=W-330;
  P.forEach((g,i)=>py[g.key]=24+i*30);rl.forEach(([k],i)=>ry[k]=24+i*30);
  let s='<svg width="'+W+'" height="'+H+'">';
  E.forEach(({g,ip,e})=>{const y1=py[g.key],y2=ry[ip],m=(x1+x2)/2;s+='<path class="edge" d="M'+x1+' '+y1+'C'+m+' '+y1+' '+m+' '+y2+' '+x2+' '+y2+'" stroke="'+COL[e.v]+'" stroke-opacity="'+(e.v=='ok'?.35:.85)+'" stroke-width="'+Math.min(1.5+e.n*.8,7)+'"/>'});
  P.forEach(g=>s+='<g class="node" data-g="'+esc(g.key)+'"><circle cx="'+x1+'" cy="'+py[g.key]+'" r="6" fill="'+COL[g.v]+'"/><text x="'+(x1-12)+'" y="'+(py[g.key]+4)+'" text-anchor="end">'+esc(g.name)+'</text></g>');
- rl.forEach(([k,r])=>s+='<g><circle cx="'+x2+'" cy="'+ry[k]+'" r="5" fill="'+COL[r.v]+'"/><text x="'+(x2+12)+'" y="'+(ry[k]+4)+'">'+esc((r.n.length>34?r.n.slice(0,33)+'…':r.n))+'</text></g>');
+ rl.forEach(([k,r])=>s+='<g><circle cx="'+x2+'" cy="'+ry[k]+'" r="5" fill="'+COL[r.v]+'"/><text x="'+(x2+12)+'" y="'+(ry[k]+4)+'">'+esc((r.n.length>46?r.n.slice(0,45)+'…':r.n))+'</text></g>');
  $('#view').innerHTML=P.length?'<div id="map">'+s+'</svg></div><p class="mu">Rouge : suspect · Orange : à vérifier · Vert : fiable. Cliquez sur un programme pour voir son détail.</p>':'<p class="mu">Aucune connexion établie.</p>';
  document.querySelectorAll('[data-g]').forEach(n=>n.onclick=()=>{open.add(n.dataset.g);tab='list';render();document.querySelector('details[data-k="'+CSS.escape(n.dataset.g)+'"]')?.scrollIntoView()})}
 document.addEventListener('input',e=>{if(e.target.id=='q'){q=e.target.value;render();const i=$('#q');i.focus();i.setSelectionRange(q.length,q.length)}if(e.target.id=='lo'){lo=e.target.checked;render()}});

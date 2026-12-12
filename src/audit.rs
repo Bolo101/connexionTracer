@@ -38,14 +38,46 @@ const COMMON_PORTS: &[u16] = &[22, 25, 53, 80, 110, 123, 143, 443, 465, 587, 853
 const DYN_DNS: &[&str] = &["duckdns.org", "no-ip.org", "no-ip.com", "ddns.net", "hopto.org", "zapto.org", "serveo.net", "ngrok.io", "ngrok-free.app", "ngrok.app", "trycloudflare.com"];
 const BAD_DIRS: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/", "/temp/", "/downloads/", "/appdata/roaming/", "/users/public/", "/$recycle.bin/"];
 
+/// Organisation probable d'après le nom de domaine (aide à l'interprétation, pas une preuve).
+pub fn org(host: &str) -> &'static str {
+    const T: &[(&str, &str)] = &[
+        ("amazonaws.com", "Amazon AWS"), ("cloudfront.net", "Amazon CloudFront"), ("1e100.net", "Google"),
+        ("googleusercontent.com", "Google Cloud"), ("google.com", "Google"), ("googlevideo.com", "Google / YouTube"),
+        ("azure.com", "Microsoft Azure"), ("azureedge.net", "Microsoft Azure"), ("microsoft.com", "Microsoft"),
+        ("akamaitechnologies.com", "Akamai (CDN)"), ("akamaiedge.net", "Akamai (CDN)"), ("fastly.net", "Fastly (CDN)"),
+        ("cloudflare.com", "Cloudflare"), ("cloudflare.net", "Cloudflare"), ("facebook.com", "Meta"), ("fbcdn.net", "Meta"),
+        ("github.com", "GitHub"), ("apple.com", "Apple"), ("aaplimg.com", "Apple"), ("ubuntu.com", "Canonical"),
+        ("canonical.com", "Canonical"), ("debian.org", "Debian"), ("nixos.org", "NixOS"), ("mozilla.net", "Mozilla"),
+        ("mozilla.com", "Mozilla"), ("linode.com", "Linode (hébergeur)"), ("digitalocean.com", "DigitalOcean (hébergeur)"),
+        ("ovh.net", "OVH (hébergeur)"), ("your-server.de", "Hetzner (hébergeur)"), ("scaleway.com", "Scaleway (hébergeur)"),
+        ("orange.fr", "Orange (accès Internet)"), ("wanadoo.fr", "Orange (accès Internet)"), ("proxad.net", "Free (accès Internet)"),
+        ("sfr.net", "SFR (accès Internet)"), ("bbox.fr", "Bouygues (accès Internet)"),
+    ];
+    let h = host.trim_end_matches('.').to_lowercase();
+    T.iter().find(|(d, _)| h == *d || h.ends_with(&format!(".{d}"))).map_or("", |(_, o)| o)
+}
+
 pub fn norm(p: &str) -> String {
     p.replace('\\', "/").to_lowercase()
 }
 
+/// Chemin de store Nix valide : /nix/store/<hash base32 de 32 caractères>-<nom>-<version>/…
+/// (un faux « /nix/store/evil/… » n'est donc pas accepté). Renvoie « nom-version ».
+fn nix_pkg(p: &str) -> Option<String> {
+    let seg = p.strip_prefix("/nix/store/")?.split('/').next()?;
+    let (hash, name) = (seg.get(..32)?, seg.get(33..)?);
+    let ok = seg.as_bytes()[32] == b'-' && !name.is_empty() && hash.chars().all(|c| "0123456789abcdfghijklmnpqrsvwxyz".contains(c));
+    ok.then(|| name.to_string())
+}
+
+fn nixos_sys(p: &str) -> bool {
+    nix_pkg(p).is_some() || p.starts_with("/run/current-system/") || p.starts_with("/run/wrappers/")
+}
+
 fn trusted_dir(p: &str) -> bool {
-    const PRE: &[&str] = &["/usr/", "/bin/", "/sbin/", "/lib", "/opt/", "/snap/", "/app/", "/nix/store/", "/var/lib/snapd/",
+    const PRE: &[&str] = &["/usr/", "/bin/", "/sbin/", "/lib", "/opt/", "/snap/", "/app/", "/var/lib/snapd/",
         "c:/windows/", "c:/program files/", "c:/program files (x86)/"];
-    PRE.iter().any(|x| p.starts_with(x)) || p.contains("/appdata/local/programs/") || p.contains("/windowsapps/")
+    PRE.iter().any(|x| p.starts_with(x)) || nixos_sys(p) || p.contains("/appdata/local/programs/") || p.contains("/windowsapps/")
         || p.contains("/appdata/local/microsoft/")
 }
 
@@ -84,29 +116,33 @@ pub fn hash_for(hashes: &Hashes, path: &str) -> String {
 
 pub fn assess(c: &mut Conn, ctx: &Ctx) {
     let path = norm(&c.exe);
-    let name = c.process.to_lowercase();
-    let name = name.trim_end_matches(".exe").to_string();
+    let mut name = c.process.to_lowercase().trim_end_matches(".exe").trim_start_matches('.').to_string();
+    if let Some(i) = name.find("-wrap") { name.truncate(i); } // « .firefox-wrapped » sous NixOS
     let (mut score, mut why): (u32, Vec<String>) = (0, vec![]);
     let mut add = |p: u32, t: String| { score += p; why.push(t); };
 
     let known = KNOWN.iter().find(|(n, _)| *n == name).map(|(_, l)| *l);
     let tdir = !path.is_empty() && trusted_dir(&path);
     let good = known.is_some() && (tdir || path.is_empty());
-    c.known = match known { Some(l) if good => l.to_string(), _ if tdir => "Logiciel installé (non répertorié)".into(), _ => String::new() };
+    c.known = match known { Some(l) if good => l.to_string(), _ if tdir => nix_pkg(&path).map_or("Logiciel installé (non répertorié)".into(), |n| format!("Paquet Nix : {n}")), _ => String::new() };
     c.trust_key = if path.is_empty() { format!("nom:{name}") } else { path.clone() };
     let internet = c.scope == "internet";
     let listen = c.direction == "listen";
     let all_if = c.laddr == "0.0.0.0" || c.laddr == "::";
 
     if c.exe.contains("(deleted)") {
-        add(70, "Le fichier du programme a été supprimé du disque alors qu'il tourne encore : technique classique pour se cacher.".into());
+        if tdir {
+            add(20, "Le fichier de ce programme a été remplacé pendant qu'il tournait (mise à jour, ou nettoyage du store Nix) : redémarrez le service pour charger la nouvelle version.".into());
+        } else {
+            add(70, "Le fichier du programme a été supprimé du disque alors qu'il tourne encore : technique classique pour se cacher.".into());
+        }
     }
     if !path.is_empty() {
         if let Some(d) = BAD_DIRS.iter().find(|d| path.contains(*d)) {
             add(35, format!("Lancé depuis un dossier inhabituel pour un logiciel installé ({}).", d.trim_matches('/')));
         }
         let win_ok = path.contains(":/windows/");
-        let nix_ok = ["/usr/", "/bin/", "/sbin/", "/lib", "/opt/"].iter().any(|x| path.starts_with(x));
+        let nix_ok = ["/usr/", "/bin/", "/sbin/", "/lib", "/opt/"].iter().any(|x| path.starts_with(x)) || nixos_sys(&path);
         if (WIN_SYS.contains(&name.as_str()) && !win_ok) || (NIX_SYS.contains(&name.as_str()) && !nix_ok && !win_ok) {
             add(75, format!("Porte le nom d'un programme système (« {name} ») mais ne se trouve pas à l'emplacement officiel : usurpation d'identité probable."));
         }
@@ -138,6 +174,9 @@ pub fn assess(c: &mut Conn, ctx: &Ctx) {
     }
     if let Some(h) = DYN_DNS.iter().find(|d| c.host.ends_with(*d)) {
         add(25, format!("La destination utilise un service de DNS dynamique ou de tunnel ({h}) : prisé des pirates, mais aussi de certains particuliers."));
+    }
+    if !good && internet && !listen && !c.host.is_empty() && !c.host_ok {
+        add(10, "Le nom de domaine associé à cette adresse n'est pas confirmé : le propriétaire d'une IP peut y inscrire n'importe quel nom.".into());
     }
     if c.direction == "in" && internet {
         if let Some(s) = sensitive(c.lport) {
@@ -173,4 +212,22 @@ pub fn assess(c: &mut Conn, ctx: &Ctx) {
     c.score = score;
     c.verdict = if c.trusted { "ok" } else if score >= 60 { "alert" } else if score >= 25 { "check" } else { "ok" };
     c.reasons = why;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn run(name: &str, exe: &str) -> Conn {
+        let mut c = Conn { process: name.into(), exe: exe.into(), direction: "listen", scope: "local", laddr: "127.0.0.1".into(), proto: "TCP", ..Default::default() };
+        let (t, d) = (HashMap::new(), HashMap::new());
+        assess(&mut c, &Ctx { trust: &t, distinct: &d, settled: true });
+        c
+    }
+    const NM: &str = "/nix/store/rfc13rdaxzq4p1w4y4350r99sk4j47zl-networkmanager-1.56.0/bin/NetworkManager";
+    #[test] fn nixos_networkmanager_est_fiable() { let c = run("NetworkManager", NM); assert_eq!(c.verdict, "ok"); assert!(c.reasons.is_empty()); }
+    #[test] fn faux_store_nix_est_suspect() { assert_eq!(run("NetworkManager", "/nix/store/evil/bin/NetworkManager").verdict, "alert"); }
+    #[test] fn svchost_dans_le_store_reste_suspect() { assert_eq!(run("svchost.exe", NM).verdict, "alert"); }
+    #[test] fn binaire_remplace_dans_le_store_pas_alarmant() { assert_ne!(run("NetworkManager", &format!("{NM} (deleted)")).verdict, "alert"); }
+    #[test] fn binaire_supprime_dans_tmp_alerte() { assert_eq!(run("x", "/tmp/x (deleted)").verdict, "alert"); }
+    #[test] fn wrapper_nix_reconnu() { assert_eq!(run(".firefox-wrappe", "/nix/store/rfc13rdaxzq4p1w4y4350r99sk4j47zl-firefox-130.0/bin/.firefox-wrapped").known, "Navigateur Firefox"); }
 }

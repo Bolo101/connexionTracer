@@ -1,2 +1,10 @@
+# Compilation :
+#   cargo build --release   -> binaire pour CETTE machine (target/release/netwatch)
+#   cargo static            -> binaire Linux 100 % statique et portable (Debian, NixOS…)
+#                              (target/x86_64-unknown-linux-gnu/release/netwatch)
+#                              NixOS : nix-shell -p glibc.static --run "cargo static"
+[alias]
+static = ["build", "--release", "--target", "x86_64-unknown-linux-gnu", "--config", "target.x86_64-unknown-linux-gnu.rustflags=['-C','target-feature=+crt-static']"]
+
 [target.x86_64-pc-windows-gnu]
 linker = "x86_64-w64-mingw32-gcc"
